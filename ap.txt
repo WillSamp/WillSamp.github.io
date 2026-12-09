@@ -1,0 +1,86 @@
+# Suporte xOne: registra esta maquina no Autopilot da Arctica.
+# Le o hash e o numero de serie; pede login por codigo; envia ao Autopilot com o seu login.
+# Nao muda nada nesta maquina.
+$ErrorActionPreference = 'Stop'
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+$tenant = '24617fec-7c4a-48f1-bba4-517594462cc4'
+$cliente = '3e4953fc-d325-47a7-84ae-4d43e75393fa'
+$graph = 'https://graph.microsoft.com/beta/deviceManagement'
+
+function Falhou($texto) { Write-Host ''; Write-Host "Nao deu certo: $texto" -ForegroundColor Red; Write-Host 'Tire uma foto desta tela e mande para o suporte interno.'; exit 1 }
+function ErroDe($e) { try { ($e.ErrorDetails.Message | ConvertFrom-Json) } catch { $null } }
+
+Write-Host ''
+Write-Host 'Suporte xOne - registrar no Autopilot' -ForegroundColor Cyan
+try {
+  $dev = Get-CimInstance -Namespace root/cimv2/mdm/dmmap -ClassName MDM_DevDetail_Ext01 -Filter "InstanceID='Ext' AND ParentID='./DevDetail'"
+  $hash = "$($dev.DeviceHardwareData)".Trim()
+  $serial = "$((Get-CimInstance -ClassName Win32_BIOS).SerialNumber)".Trim()
+} catch { Falhou 'o Windows nao entregou o hash (abra com Shift+F10 na primeira tela).' }
+if (-not $hash) { Falhou 'o Windows nao entregou o hash.' }
+Write-Host "Maquina: numero de serie $serial"
+
+try {
+  $dc = Invoke-RestMethod -Method Post -Uri "https://login.microsoftonline.com/$tenant/oauth2/v2.0/devicecode" -Body @{ client_id = $cliente; scope = 'https://graph.microsoft.com/DeviceManagementServiceConfig.ReadWrite.All' }
+} catch { Falhou 'sem internet? Conecte esta maquina ao Wi-Fi na tela do Windows e rode de novo.' }
+Write-Host ''
+Write-Host 'No celular ou no seu computador:' -ForegroundColor Yellow
+Write-Host "  1. Abra $($dc.verification_uri)"
+Write-Host "  2. Digite o codigo: $($dc.user_code)" -ForegroundColor Yellow
+Write-Host '  3. Entre com a SUA conta da Arctica.'
+Write-Host ''
+Write-Host 'Esperando o login...'
+$token = $null
+$fim = (Get-Date).AddSeconds([int]$dc.expires_in)
+while (-not $token -and (Get-Date) -lt $fim) {
+  Start-Sleep -Seconds ([int]$dc.interval)
+  try {
+    $t = Invoke-RestMethod -Method Post -Uri "https://login.microsoftonline.com/$tenant/oauth2/v2.0/token" -Body @{ grant_type = 'urn:ietf:params:oauth:grant-type:device_code'; client_id = $cliente; device_code = $dc.device_code }
+    $token = $t.access_token
+  } catch {
+    $e = ErroDe $_
+    if ($e.error -ne 'authorization_pending' -and $e.error -ne 'slow_down') { Falhou "login recusado ($($e.error))." }
+  }
+}
+if (-not $token) { Falhou 'o codigo expirou. Rode de novo.' }
+$cab = @{ Authorization = "Bearer $token" }
+Write-Host 'Login ok. Enviando ao Autopilot...' -ForegroundColor Green
+
+$corpo = @{
+  '@odata.type' = '#microsoft.graph.importedWindowsAutopilotDeviceIdentity'
+  serialNumber = $serial
+  productKey = ''
+  hardwareIdentifier = $hash
+  groupTag = ''
+  assignedUserPrincipalName = ''
+  state = @{ deviceImportStatus = 'pending'; deviceRegistrationId = ''; deviceErrorCode = 0; deviceErrorName = '' }
+} | ConvertTo-Json -Depth 4
+try {
+  $imp = Invoke-RestMethod -Method Post -Uri "$graph/importedWindowsAutopilotDeviceIdentities" -Headers $cab -Body $corpo -ContentType 'application/json'
+} catch {
+  $e = ErroDe $_
+  if ($_.Exception.Response.StatusCode.value__ -eq 403) { Falhou 'sua conta nao tem permissao para registrar no Autopilot. Peca para um admin.' }
+  Falhou "a Microsoft recusou o envio ($($e.error.message))."
+}
+
+Write-Host 'Enviado. A Microsoft esta processando (alguns minutos)...'
+$estado = 'pending'
+for ($i = 0; $i -lt 40 -and ($estado -eq 'pending' -or $estado -eq 'unknown'); $i++) {
+  Start-Sleep -Seconds 15
+  try {
+    $x = Invoke-RestMethod -Uri "$graph/importedWindowsAutopilotDeviceIdentities/$($imp.id)" -Headers $cab
+    $estado = "$($x.state.deviceImportStatus)"
+    $erro = "$($x.state.deviceErrorName)"
+  } catch { }
+}
+if ($estado -eq 'error') {
+  if ($erro -match 'AlreadyAssigned') { Write-Host ''; Write-Host 'Esta maquina ja estava no Autopilot. Pode seguir.' -ForegroundColor Green }
+  else { Falhou "a Microsoft nao aceitou o hash ($erro)." }
+} elseif ($estado -ne 'complete') {
+  Write-Host 'Ainda processando. Acompanhe no Suporte xOne > Preparar maquina.' -ForegroundColor Yellow
+}
+try { Invoke-RestMethod -Method Post -Uri "$graph/windowsAutopilotSettings/sync" -Headers $cab | Out-Null } catch { }
+Write-Host ''
+Write-Host "Pronto: $serial registrada no Autopilot." -ForegroundColor Green
+Write-Host 'Acompanhe no Suporte xOne > Preparar maquina. Quando aparecer "Pronta para reiniciar",'
+Write-Host 'reinicie esta maquina (feche esta janela e use o botao de desligar, ou digite: shutdown /r /t 0).'
